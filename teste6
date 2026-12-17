@@ -1,0 +1,1007 @@
+if getgenv and getgenv().BW_Panel_Unload then
+    pcall(getgenv().BW_Panel_Unload)
+end
+
+local cloneref   = cloneref or function(o) return o end
+local RS         = cloneref(game:GetService("ReplicatedStorage"))
+local CS         = cloneref(game:GetService("CollectionService"))
+local UIS        = cloneref(game:GetService("UserInputService"))
+local RunService = cloneref(game:GetService("RunService"))
+local TweenSvc   = cloneref(game:GetService("TweenService"))
+local Players    = cloneref(game:GetService("Players"))
+local CoreGui    = cloneref(game:GetService("CoreGui"))
+local LP         = Players.LocalPlayer
+
+local floor  = math.floor
+local format = string.format
+local rgb    = Color3.fromRGB
+
+-- =========================================================
+-- AUTO-TARGET ORIGINAL
+-- =========================================================
+local RANGE           = 350
+local INTERVAL        = 0
+local PACK            = 1000
+local RESPECT_CD      = false
+local EXCLUDE_FRIENDS = true
+
+local Trigger = RS:WaitForChild("Network"):WaitForChild("AbilityTrigger")
+local SUP     = { Area = 1, Hit = 1, Click = 1, Hold = 1, DualHold = 1 }
+local NAMES   = { "Equip", "Unequip", "SetTarget" }
+local F, T    = {}, {}
+
+local function add(m) if m:IsA("Model") then T[m] = true end end
+for _, m in CS:GetTagged("Target") do add(m) end
+CS:GetInstanceAddedSignal("Target"):Connect(add)
+CS:GetInstanceRemovedSignal("Target"):Connect(function(m) T[m] = nil end)
+
+local friendCache = {}
+local function refreshFriend(player)
+    if not player or player == LP then return end
+    task.spawn(function()
+        local ok, result = pcall(function() return LP:IsFriendsWith(player.UserId) end)
+        friendCache[player.UserId] = ok and result or false
+    end)
+end
+for _, p in ipairs(Players:GetPlayers()) do refreshFriend(p) end
+Players.PlayerAdded:Connect(refreshFriend)
+Players.PlayerRemoving:Connect(function(p) friendCache[p.UserId] = nil end)
+
+getgenv().whitelist = getgenv().whitelist or {}
+local whitelist = getgenv().whitelist
+
+local function isBlocked(player)
+    if not player or player == LP then return false end
+    if whitelist[player.UserId] then return true end
+    local cached = friendCache[player.UserId]
+    if cached ~= nil then return cached end
+    local ok, res = pcall(function() return LP:IsFriendsWith(player.UserId) end)
+    local isF = ok and res or false
+    friendCache[player.UserId] = isF
+    return isF
+end
+getgenv().isBlockedPlayer = isBlocked
+
+local function isFriendModel(model)
+    local player = Players:GetPlayerFromCharacter(model)
+    if not player or player == LP then return false end
+    if not EXCLUDE_FRIENDS then return whitelist[player.UserId] == true end
+    return isBlocked(player)
+end
+
+local function load(gc)
+    pcall(function()
+        local env = getsenv(RS.Scene.Player.UIs)
+        for _, k in NAMES do F[k] = rawget(env, k) end
+    end)
+    if gc and not next(F) then
+        pcall(function()
+            for _, f in getgc() do
+                local n = type(f) == "function" and debug.info(f, "n")
+                if table.find(NAMES, n) then
+                    local ok, s = pcall(function() return getfenv(f).script end)
+                    if ok and s and s.Name == "UIs" then F[n] = f end
+                end
+            end
+        end)
+    end
+end
+
+local fn, idx, nxt = nil, nil, 0
+local function equipped()
+    if not idx then
+        if os.clock() < nxt then return end
+        nxt = os.clock() + 0.25
+        for _, k in NAMES do
+            if F[k] then
+                for i, v in pairs(debug.getupvalues(F[k])) do
+                    if type(v) == "table" and type(v.Name) == "string" and type(v.Data) == "table" then
+                        fn, idx = F[k], i
+                        return v
+                    end
+                end
+            end
+        end
+        return
+    end
+    local a, b = debug.getupvalue(fn, idx)
+    local v = type(a) == "table" and a or b
+    if type(v) == "table" and type(v.Data) == "table" then
+        return v
+    end
+    idx = nil
+    return nil
+end
+
+local function pick(root, range)
+    local cam = workspace.CurrentCamera
+    local vp  = cam.ViewportSize
+    local m   = UIS:GetMouseLocation()
+    if m.X <= 0 and m.Y <= 0 then
+        m = Vector2.new(vp.X / 2, vp.Y / 2)
+    end
+    local rp       = root.Position
+    local me       = LP.Character
+    local best, bs = nil, math.huge
+    for t in T do
+        if not isFriendModel(t) then
+            local pp = t.PrimaryPart
+            local h  = pp and t ~= me and t:FindFirstChildOfClass("Humanoid")
+            if h and h.Health > 0 and (pp.Position - rp).Magnitude <= range
+                and t:FindFirstChild("CharacterValues") then
+                local p, on = cam:WorldToViewportPoint(pp.Position)
+                local dx, dy = p.X - m.X, p.Y - m.Y
+                local dist = dx * dx + dy * dy
+                if on and p.Z > 0 and dist < bs then
+                    best, bs = t, dist
+                end
+            end
+        end
+    end
+    if not best then
+        local cd = math.huge
+        for t in T do
+            if not isFriendModel(t) then
+                local pp = t.PrimaryPart
+                local h  = pp and t ~= me and t:FindFirstChildOfClass("Humanoid")
+                if h and h.Health > 0 and t:FindFirstChild("CharacterValues") then
+                    local d = (pp.Position - rp).Magnitude
+                    if d <= range and d < cd then
+                        best, cd = t, d
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local last, ceq, key, larg, pack = 0, nil, nil, nil, nil
+local function step()
+    local c       = LP.Character
+    local root, h = c and c.PrimaryPart, c and c:FindFirstChildOfClass("Humanoid")
+    local eq      = root and h and h.Health > 0 and equipped()
+    if not eq or not SUP[eq.Data.Type] or os.clock() - last < INTERVAL then return end
+    local d, n = eq.Data, eq.Name
+    if eq ~= ceq then ceq, key = eq, (n:gsub("[^%w_]", "_")) end
+
+    if RESPECT_CD then
+        local cd = LP:FindFirstChild("Cooldowns")
+        local e  = cd and cd:GetAttribute(key)
+        if e and workspace:GetServerTimeNow() < e then return end
+        if d.Mana then
+            local cv = c:FindFirstChild("CharacterValues")
+            local mv = cv and cv:FindFirstChild(d.ManaType or "Magic")
+            if not mv or mv.Value < d.Mana then return end
+        end
+    end
+
+    local t = d.Type ~= "Area" and pick(root, d.Magnitude or RANGE)
+    if d.Type ~= "Area" and not t then return end
+    last = os.clock()
+    local arg = t and (d.Type == "Hit" and CFrame.new(t.PrimaryPart.Position) or t)
+    if arg ~= larg then larg, pack = arg, table.create(PACK, arg) end
+    Trigger:FireServer(n, table.unpack(pack))
+end
+
+local conn    = nil
+local enabled = false
+
+local function setEnabled(state)
+    enabled = state
+    if enabled then
+        if not next(F) then task.spawn(load, true) end
+        if not conn then
+            conn = RunService.Heartbeat:Connect(function()
+                pcall(step)
+            end)
+        end
+    else
+        if conn then
+            conn:Disconnect()
+            conn = nil
+        end
+    end
+end
+
+getgenv().setAutoEnabled = setEnabled
+
+-- =========================================================
+-- CORES / HELPERS
+-- =========================================================
+local ROXO   = rgb(139, 107, 255)
+local CINZA  = rgb(107, 107, 128)
+local TEXTO  = rgb(232, 232, 242)
+local SUB    = rgb(208, 208, 224)
+local CARD   = rgb(17, 17, 26)
+local LINHA  = rgb(28, 28, 39)
+local OFF    = rgb(42, 42, 56)
+local ESCURO = rgb(15, 17, 26)
+
+local COL_WHITE  = rgb(224, 228, 236)
+local COL_BLACK  = rgb(0, 0, 0)
+local COL_GOLD   = rgb(255, 215, 0)
+local COL_VIS    = rgb(125, 235, 145)
+local COL_INVIS  = rgb(255, 115, 115)
+local COL_HP_HI  = rgb(135, 235, 145)
+local COL_HP_MID = rgb(255, 200, 80)
+local COL_HP_LOW = rgb(255, 85, 85)
+local COL_DEF    = rgb(200, 160, 255)
+
+local SPECIES_COL = {
+    Mortal = rgb(112, 192, 125), Vampire = rgb(205, 54, 59), Hybrid = rgb(254, 219, 63),
+    Werewolf = rgb(254, 219, 63), Witch = rgb(128, 82, 193), Siphoner = rgb(237, 131, 138),
+    Hunter = rgb(120, 199, 114), Heretic = rgb(188, 101, 169), Bloodwitch = rgb(188, 101, 169),
+    Original = rgb(178, 58, 64), ["Original Vampire"] = rgb(178, 58, 64), ["Original Hybrid"] = rgb(205, 54, 59),
+    ["Upgraded Original Vampire"] = rgb(178, 58, 64), Firstblood = rgb(178, 58, 64),
+    Phoenix = rgb(223, 129, 96), Immortal = COL_GOLD, Tribrid = rgb(36, 70, 242),
+    Triblood = rgb(36, 70, 242), Psychic = rgb(242, 233, 255), Muse = rgb(254, 194, 14),
+    Fairy = rgb(254, 194, 14), Werewitch = rgb(201, 69, 150), ["Trans. Vampire"] = rgb(205, 54, 59),
+    ["Trans. Bloodwitch"] = rgb(188, 101, 169), ["Trans. Hybrid"] = rgb(254, 219, 63),
+    ["Trans. Triblood"] = rgb(36, 70, 242), ["Ancestor Witch"] = rgb(128, 82, 193),
+}
+
+local CHAR_COL = {
+    Dahlia = rgb(35, 74, 45), Inadu = rgb(62, 127, 160), Hollow = rgb(62, 127, 160), ["The Hollow"] = rgb(62, 127, 160),
+    Hope = rgb(0, 110, 255), Freya = rgb(62, 137, 160), Bonnie = rgb(140, 70, 137), Esther = rgb(87, 77, 109),
+    Davina = rgb(168, 95, 240), Josie = rgb(237, 131, 138), Lizzie = rgb(237, 131, 138), Kai = rgb(237, 131, 138),
+    Valerie = rgb(237, 131, 138), Nora = rgb(237, 131, 138), Mary = rgb(237, 131, 138), Liv = rgb(134, 141, 174),
+    Ivy = rgb(107, 98, 196), Vincent = rgb(255, 201, 115), Cleo = rgb(237, 168, 57), Ariane = rgb(108, 8, 8),
+    Madison = rgb(108, 8, 8), Celeste = rgb(128, 82, 193), Bastianna = rgb(128, 82, 193), Genevieve = rgb(128, 82, 193),
+    Monique = rgb(128, 82, 193), Briar = rgb(251, 134, 146), Ariana = rgb(187, 38, 90), Rio = rgb(61, 97, 46),
+    Caroline = rgb(205, 54, 59), Damon = rgb(205, 54, 59), Katherine = rgb(205, 54, 59), Stefan = rgb(205, 54, 59),
+    Elijah = rgb(178, 58, 64), Mikael = rgb(178, 58, 64), Rebekah = rgb(178, 58, 64), Lucien = rgb(178, 58, 64),
+    Klaus = rgb(205, 54, 59), Hayley = rgb(254, 219, 63), Tyler = rgb(254, 219, 63), Jules = rgb(254, 219, 63),
+    Cami = rgb(112, 192, 125), Elena = rgb(112, 192, 125),
+}
+
+local function novo(classe, props, pai)
+    local o = Instance.new(classe)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = pai
+    return o
+end
+
+local function canto(pai, r)
+    return novo("UICorner", { CornerRadius = UDim.new(0, r) }, pai)
+end
+
+local function borda(pai, cor)
+    return novo("UIStroke", { Color = cor, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, pai)
+end
+
+local function texto(pai, txt, x, y, w, h, tam, cor, negrito, alinha)
+    return novo("TextLabel", {
+        BackgroundTransparency = 1,
+        Text = txt,
+        Position = UDim2.fromOffset(x, y),
+        Size = UDim2.fromOffset(w, h),
+        TextSize = tam,
+        TextColor3 = cor,
+        Font = negrito and Enum.Font.GothamBold or Enum.Font.Gotham,
+        TextXAlignment = alinha or Enum.TextXAlignment.Left,
+    }, pai)
+end
+
+local function getGuiParent()
+    if type(gethui) == "function" then
+        local ok, h = pcall(gethui)
+        if ok and h then return h end
+    end
+    local ok, pg = pcall(function() return LP:WaitForChild("PlayerGui") end)
+    return (ok and pg) or CoreGui
+end
+
+local parentGui = getGuiParent()
+
+for _, nome in ipairs({ "PainelAdm", "PainelWhitelist", "BW_Mobile_ESP", "BW_Mobile_ESP_Btn" }) do
+    local old = parentGui:FindFirstChild(nome)
+    if old then old:Destroy() end
+end
+
+local espCfg = {
+    enabled   = false,
+    showChar  = true,
+    showDist  = true,
+    showInvis = false,
+    maxDist   = 500,
+    thickness = 2,
+}
+getgenv().espCfg = espCfg
+
+-- =========================================================
+-- PAINEL
+-- =========================================================
+local gui = novo("ScreenGui", {
+    Name = "PainelAdm",
+    ResetOnSpawn = false,
+    IgnoreGuiInset = true,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, parentGui)
+
+novo("Frame", { Name = "Fundo", Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 1 }, gui)
+novo("Frame", { Name = "Neve", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 2 }, gui)
+
+local painel = novo("Frame", {
+    Name = "Painel",
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(0.5, 0.5),
+    Size = UDim2.fromOffset(640, 400),
+    BackgroundColor3 = rgb(12, 12, 19),
+    BackgroundTransparency = 0.08,
+    BorderSizePixel = 0,
+    ZIndex = 3,
+    Active = true,
+    Visible = false,
+}, gui)
+canto(painel, 14)
+borda(painel, rgb(35, 35, 47))
+novo("UIScale", {}, painel)
+
+local menu = novo("Frame", { Name = "Menu", Size = UDim2.fromOffset(150, 400), BackgroundTransparency = 1 }, painel)
+novo("Frame", { Position = UDim2.fromOffset(149, 0), Size = UDim2.fromOffset(1, 400), BackgroundColor3 = LINHA, BorderSizePixel = 0 }, menu)
+
+local logo = novo("Frame", { Position = UDim2.fromOffset(16, 14), Size = UDim2.fromOffset(28, 28), BackgroundColor3 = ROXO, BorderSizePixel = 0 }, menu)
+canto(logo, 8)
+novo("TextLabel", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Text = "B", Font = Enum.Font.GothamBold, TextSize = 16, TextColor3 = ESCURO }, logo)
+texto(menu, "Bewitched", 52, 11, 94, 18, 15, TEXTO, true)
+texto(menu, "painel", 52, 29, 90, 12, 10, CINZA, false)
+
+local nomes = { "Cancel", "Whitelist", "ESP" }
+for i, n in ipairs(nomes) do
+    local b = novo("TextButton", {
+        Name = n, Text = "", AutoButtonColor = false,
+        Position = UDim2.fromOffset(10, 64 + (i - 1) * 40),
+        Size = UDim2.fromOffset(130, 36),
+        BackgroundColor3 = rgb(25, 25, 36),
+        BackgroundTransparency = 1, BorderSizePixel = 0,
+    }, menu)
+    canto(b, 8)
+    local ponto = novo("Frame", { Name = "Ponto", Position = UDim2.fromOffset(12, 14), Size = UDim2.fromOffset(8, 8), BackgroundColor3 = CINZA, BorderSizePixel = 0 }, b)
+    canto(ponto, 4)
+    local rot = texto(b, n, 30, 0, 96, 36, 13, CINZA, false)
+    rot.Name = "Rotulo"
+end
+
+local topo = novo("Frame", { Name = "Topo", Position = UDim2.fromOffset(150, 0), Size = UDim2.fromOffset(490, 52), BackgroundTransparency = 1 }, painel)
+local aba = novo("Frame", { Name = "Aba", Position = UDim2.fromOffset(14, 10), Size = UDim2.fromOffset(110, 32), BackgroundColor3 = rgb(20, 20, 32), BorderSizePixel = 0 }, topo)
+canto(aba, 8)
+novo("Frame", { Position = UDim2.fromOffset(0, 30), Size = UDim2.fromOffset(110, 2), BackgroundColor3 = ROXO, BorderSizePixel = 0 }, aba)
+local titulo = texto(aba, "Cancel", 0, 0, 110, 30, 13, TEXTO, false, Enum.TextXAlignment.Center)
+titulo.Name = "Titulo"
+
+local buscar = novo("TextBox", {
+    Name = "Buscar", Position = UDim2.fromOffset(134, 10), Size = UDim2.fromOffset(342, 32),
+    BackgroundColor3 = CARD, PlaceholderText = "Buscar", PlaceholderColor3 = CINZA,
+    Text = "", TextColor3 = TEXTO, Font = Enum.Font.Gotham, TextSize = 13,
+    ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left, BorderSizePixel = 0,
+}, topo)
+canto(buscar, 8)
+borda(buscar, LINHA)
+novo("UIPadding", { PaddingLeft = UDim.new(0, 12) }, buscar)
+
+local cont = novo("Frame", { Name = "Conteudo", Position = UDim2.fromOffset(164, 60), Size = UDim2.fromOffset(462, 296), BackgroundTransparency = 1 }, painel)
+
+local function pagina(nome)
+    return novo("Frame", { Name = nome, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = (nome == "Cancel") }, cont)
+end
+
+local function card(pai, x, y, w, h, titulo_)
+    local c = novo("Frame", { Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BackgroundColor3 = CARD, BorderSizePixel = 0 }, pai)
+    canto(c, 10)
+    borda(c, LINHA)
+    local d = novo("Frame", { Position = UDim2.fromOffset(12, 16), Size = UDim2.fromOffset(6, 6), BackgroundColor3 = ROXO, BorderSizePixel = 0 }, c)
+    canto(d, 3)
+    texto(c, titulo_, 24, 8, w - 36, 22, 14, TEXTO, true)
+    return c
+end
+
+local function interruptor(c, w, y, nome, ligado)
+    texto(c, nome, 12, y, w - 70, 24, 13, SUB, false)
+    local sw = novo("TextButton", {
+        Name = "Switch", Text = "", AutoButtonColor = false,
+        Position = UDim2.fromOffset(w - 44, y + 4), Size = UDim2.fromOffset(32, 17),
+        BackgroundColor3 = ligado and ROXO or OFF, BorderSizePixel = 0,
+    }, c)
+    canto(sw, 9)
+    sw:SetAttribute("On", ligado)
+    local b = novo("Frame", {
+        Name = "Bolinha",
+        Position = ligado and UDim2.fromOffset(17, 2) or UDim2.fromOffset(2, 2),
+        Size = UDim2.fromOffset(13, 13), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0,
+    }, sw)
+    canto(b, 7)
+    return sw
+end
+
+local function slider(c, w, y, nome, minimo, maximo, valor)
+    local p = (valor - minimo) / (maximo - minimo)
+    local s = novo("Frame", { Name = "Slider", Position = UDim2.fromOffset(0, y), Size = UDim2.fromOffset(w, 40), BackgroundTransparency = 1 }, c)
+    s:SetAttribute("Min", minimo)
+    s:SetAttribute("Max", maximo)
+    texto(s, nome, 12, 0, w - 70, 18, 13, SUB, false)
+    local v = texto(s, tostring(valor), w - 62, 0, 50, 18, 13, CINZA, false, Enum.TextXAlignment.Right)
+    v.Name = "Valor"
+    local tr = novo("Frame", { Name = "Trilha", Position = UDim2.fromOffset(12, 26), Size = UDim2.fromOffset(w - 24, 3), BackgroundColor3 = OFF, BorderSizePixel = 0 }, s)
+    canto(tr, 2)
+    local fill = novo("Frame", { Name = "Fill", Size = UDim2.fromScale(p, 1), BackgroundColor3 = ROXO, BorderSizePixel = 0 }, tr)
+    canto(fill, 2)
+    local bola = novo("Frame", { Name = "Bolinha", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(p, 0.5), Size = UDim2.fromOffset(11, 11), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, ZIndex = 2 }, tr)
+    canto(bola, 6)
+    novo("TextButton", { Name = "Hit", Text = "", BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 16), Size = UDim2.fromOffset(w - 24, 23), ZIndex = 3 }, s)
+    return s
+end
+
+local pCancel = pagina("Cancel")
+local cCancel = card(pCancel, 0, 0, 462, 84, "Cancel")
+local swCancel = interruptor(cCancel, 462, 40, "Ativar/desligar Cancel", false)
+
+local pWhite = pagina("Whitelist")
+local cLista = card(pWhite, 0, 0, 226, 196, "Na lista")
+local listaFrame = novo("ScrollingFrame", {
+    Name = "Lista", Position = UDim2.fromOffset(6, 38), Size = UDim2.fromOffset(214, 152),
+    BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
+    ScrollBarImageColor3 = ROXO, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(),
+}, cLista)
+novo("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, listaFrame)
+
+local cOpcoes = card(pWhite, 236, 0, 226, 126, "Opções")
+local swWhite = interruptor(cOpcoes, 226, 40, "Ativar whitelist", true)
+local caixa = novo("TextBox", {
+    Position = UDim2.fromOffset(12, 84), Size = UDim2.fromOffset(202, 30),
+    BackgroundColor3 = rgb(12, 12, 19), PlaceholderText = "Adicionar jogador",
+    PlaceholderColor3 = CINZA, Text = "", TextColor3 = TEXTO, Font = Enum.Font.Gotham,
+    TextSize = 13, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left, BorderSizePixel = 0,
+}, cOpcoes)
+canto(caixa, 8)
+borda(caixa, LINHA)
+novo("UIPadding", { PaddingLeft = UDim.new(0, 10) }, caixa)
+
+local pEsp = pagina("ESP")
+local cVisual = card(pEsp, 0, 0, 226, 176, "Visual")
+local swEsp     = interruptor(cVisual, 226, 40,  "Ativar ESP", false)
+local swEspChar = interruptor(cVisual, 226, 72,  "Mostrar personagem", true)
+local swEspMet  = interruptor(cVisual, 226, 104, "Mostrar metros", true)
+local swEspInv  = interruptor(cVisual, 226, 136, "Mostrar invisibilidade", false)
+
+local cAjustes = card(pEsp, 236, 0, 226, 120, "Ajustes")
+local slDist = slider(cAjustes, 226, 40, "Distância máxima", 0, 800, 500)
+local slEsp  = slider(cAjustes, 226, 82, "Espessura", 1, 8, 2)
+
+novo("Frame", { Position = UDim2.fromOffset(150, 364), Size = UDim2.fromOffset(490, 1), BackgroundColor3 = LINHA, BorderSizePixel = 0 }, painel)
+local rodape = novo("Frame", { Name = "Rodape", Position = UDim2.fromOffset(150, 366), Size = UDim2.fromOffset(490, 30), BackgroundTransparency = 1 }, painel)
+texto(rodape, "Bewitched", 14, 7, 200, 16, 10, rgb(85, 85, 106), false)
+local info = texto(rodape, "60 fps  111 ms", 276, 7, 200, 16, 10, rgb(85, 85, 106), false, Enum.TextXAlignment.Right)
+info.Name = "Info"
+
+-- =========================================================
+-- SWITCHES / ABAS / WHITELIST
+-- =========================================================
+local function setSwitch(sw, v)
+    sw:SetAttribute("On", v)
+    TweenSvc:Create(sw, TweenInfo.new(0.15), { BackgroundColor3 = v and ROXO or OFF }):Play()
+    TweenSvc:Create(sw.Bolinha, TweenInfo.new(0.15), {
+        Position = v and UDim2.fromOffset(17, 2) or UDim2.fromOffset(2, 2)
+    }):Play()
+end
+
+local function hookSwitch(sw, callback)
+    local function visual(animar)
+        local on = sw:GetAttribute("On")
+        local ti = TweenInfo.new(animar and 0.15 or 0)
+        TweenSvc:Create(sw, ti, { BackgroundColor3 = on and ROXO or OFF }):Play()
+        TweenSvc:Create(sw.Bolinha, ti, {
+            Position = on and UDim2.fromOffset(17, 2) or UDim2.fromOffset(2, 2)
+        }):Play()
+    end
+    visual(false)
+    sw.MouseButton1Click:Connect(function()
+        local new = not sw:GetAttribute("On")
+        visual(true)
+        sw:SetAttribute("On", new)
+        if callback then callback(new) end
+    end)
+end
+
+local function abrirAba(nome)
+    titulo.Text = nome
+    for _, n in ipairs(nomes) do
+        local ativo = (n == nome)
+        cont[n].Visible = ativo
+        local b = menu[n]
+        b.BackgroundTransparency = ativo and 0 or 1
+        b.Rotulo.TextColor3 = ativo and TEXTO or CINZA
+        b.Ponto.BackgroundColor3 = ativo and ROXO or CINZA
+    end
+end
+
+for _, n in ipairs(nomes) do
+    menu[n].MouseButton1Click:Connect(function() abrirAba(n) end)
+end
+abrirAba("Cancel")
+
+local function addWhitelistRow(p)
+    local row = novo("Frame", {
+        Name = tostring(p.UserId), Size = UDim2.new(1, -4, 0, 32),
+        BackgroundColor3 = CARD, BorderSizePixel = 0,
+    }, listaFrame)
+    canto(row, 8)
+
+    local av = novo("ImageLabel", {
+        Position = UDim2.fromOffset(8, 5), Size = UDim2.fromOffset(22, 22),
+        BackgroundColor3 = rgb(30, 30, 42), BorderSizePixel = 0,
+    }, row)
+    canto(av, 11)
+    task.spawn(function()
+        local ok, img = pcall(function()
+            return Players:GetUserThumbnailAsync(p.UserId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size48x48)
+        end)
+        if ok then av.Image = img end
+    end)
+
+    texto(row, p.DisplayName .. "  @" .. p.Name, 38, 4, 112, 24, 11, SUB, false)
+
+    local btn = novo("TextButton", {
+        Text = "Remover", Position = UDim2.fromOffset(156, 5), Size = UDim2.fromOffset(54, 22),
+        BackgroundColor3 = rgb(35, 35, 48), TextColor3 = SUB, Font = Enum.Font.GothamMedium,
+        TextSize = 10, BorderSizePixel = 0,
+    }, row)
+    canto(btn, 6)
+
+    btn.MouseButton1Click:Connect(function()
+        whitelist[p.UserId] = nil
+        row:Destroy()
+    end)
+end
+
+local function rebuildWhitelistUI()
+    for _, c in ipairs(listaFrame:GetChildren()) do
+        if c:IsA("Frame") then c:Destroy() end
+    end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP and whitelist[p.UserId] then
+            addWhitelistRow(p)
+        end
+    end
+end
+
+caixa.FocusLost:Connect(function(enter)
+    if not enter then return end
+    local q = caixa.Text:lower():gsub("^@", "")
+    if q == "" then return end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP and (p.Name:lower():find(q, 1, true) or p.DisplayName:lower():find(q, 1, true)) then
+            whitelist[p.UserId] = true
+            if not listaFrame:FindFirstChild(tostring(p.UserId)) then
+                addWhitelistRow(p)
+            end
+            caixa.Text = ""
+            break
+        end
+    end
+end)
+
+-- =========================================================
+-- ESP (SEU CÓDIGO)
+-- =========================================================
+local espFolder = novo("Folder", { Name = "BW_Mobile_ESP" }, parentGui)
+local entries = {}
+local espConns = {}
+local myRoot = nil
+
+local function refreshMyRoot(char)
+    myRoot = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
+end
+if LP.Character then task.spawn(refreshMyRoot, LP.Character) end
+table.insert(espConns, LP.CharacterAdded:Connect(refreshMyRoot))
+table.insert(espConns, LP.CharacterRemoving:Connect(function() myRoot = nil end))
+
+local function isRegent(char, cv)
+    local regVal = cv and cv:FindFirstChild("Regent")
+    if regVal then
+        if regVal:IsA("BoolValue") then return regVal.Value end
+        return true
+    end
+    if cv and cv:GetAttribute("Regent") == true then return true end
+    return char ~= nil and (char:FindFirstChild("Regent") ~= nil or char:GetAttribute("Regent") == true)
+end
+
+local function isInvisible(char, cv)
+    if char:GetAttribute("Invisible") or char:FindFirstChild("Invisique") or char:FindFirstChild("AstralProjection") then return true end
+    if cv and (cv:FindFirstChild("Invisique") or cv:FindFirstChild("Invisible")) then return true end
+    local head = char:FindFirstChild("Head")
+    if head and head.Transparency >= 0.9 then return true end
+    local torso = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+    return torso ~= nil and torso.Transparency >= 0.9
+end
+
+local function makeLabel(parent, fontSize, bold, order)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, 0, 0, fontSize + 2)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = bold and Enum.Font.GothamBold or Enum.Font.GothamMedium
+    lbl.TextSize = fontSize
+    lbl.TextColor3 = COL_WHITE
+    lbl.TextStrokeColor3 = COL_BLACK
+    lbl.TextStrokeTransparency = 0
+    lbl.Text = ""
+    lbl.LayoutOrder = order
+    lbl.Parent = parent
+    return lbl
+end
+
+local function removeESP(player)
+    local entry = entries[player]
+    if entry then
+        if entry.Billboard then entry.Billboard:Destroy() end
+        entries[player] = nil
+    end
+end
+
+local function createESP(player)
+    if player == LP then return end
+    removeESP(player)
+
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "ESP_" .. player.Name
+    bb.Size = UDim2.fromOffset(220, 88)
+    bb.StudsOffset = Vector3.new(0, 3.4, 0)
+    bb.AlwaysOnTop = true
+    bb.ResetOnSpawn = false
+    bb.Enabled = false
+    bb.Parent = espFolder
+
+    local container = Instance.new("Frame")
+    container.Size = UDim2.fromScale(1, 1)
+    container.BackgroundTransparency = 1
+    container.Parent = bb
+
+    local list = Instance.new("UIListLayout")
+    list.SortOrder = Enum.SortOrder.LayoutOrder
+    list.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    list.VerticalAlignment = Enum.VerticalAlignment.Center
+    list.Padding = UDim.new(0, 1)
+    list.Parent = container
+
+    local crownIcon = Instance.new("ImageLabel")
+    crownIcon.Size = UDim2.fromOffset(16, 16)
+    crownIcon.BackgroundTransparency = 1
+    crownIcon.Image = "rbxassetid://7733765398"
+    crownIcon.ImageColor3 = COL_GOLD
+    crownIcon.Visible = false
+    crownIcon.LayoutOrder = 1
+    crownIcon.Parent = container
+
+    local charLbl = makeLabel(container, 14, true, 2)
+    local userLbl = makeLabel(container, 12, false, 3)
+    userLbl.Text = format("[%s]", player.Name)
+
+    local midRow = Instance.new("Frame")
+    midRow.Size = UDim2.new(1, 0, 0, 14)
+    midRow.BackgroundTransparency = 1
+    midRow.LayoutOrder = 4
+    midRow.Parent = container
+
+    local midLayout = Instance.new("UIListLayout")
+    midLayout.FillDirection = Enum.FillDirection.Horizontal
+    midLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    midLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+    midLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    midLayout.Parent = midRow
+
+    local distLbl = Instance.new("TextLabel")
+    distLbl.AutomaticSize = Enum.AutomaticSize.X
+    distLbl.Size = UDim2.fromOffset(0, 14)
+    distLbl.BackgroundTransparency = 1
+    distLbl.Font = Enum.Font.GothamMedium
+    distLbl.TextSize = 12
+    distLbl.TextColor3 = COL_WHITE
+    distLbl.TextStrokeColor3 = COL_BLACK
+    distLbl.TextStrokeTransparency = 0
+    distLbl.LayoutOrder = 1
+    distLbl.Parent = midRow
+
+    local visLbl = Instance.new("TextLabel")
+    visLbl.AutomaticSize = Enum.AutomaticSize.X
+    visLbl.Size = UDim2.fromOffset(0, 14)
+    visLbl.BackgroundTransparency = 1
+    visLbl.Font = Enum.Font.GothamBold
+    visLbl.TextSize = 12
+    visLbl.TextStrokeColor3 = COL_BLACK
+    visLbl.TextStrokeTransparency = 0
+    visLbl.LayoutOrder = 2
+    visLbl.Parent = midRow
+
+    local hpLbl = makeLabel(container, 13, true, 5)
+
+    entries[player] = {
+        Billboard = bb,
+        Regent    = crownIcon,
+        CharLbl   = charLbl,
+        DistLbl   = distLbl,
+        VisLbl    = visLbl,
+        HpLbl     = hpLbl,
+    }
+end
+
+for _, p in ipairs(Players:GetPlayers()) do createESP(p) end
+table.insert(espConns, Players.PlayerAdded:Connect(createESP))
+table.insert(espConns, Players.PlayerRemoving:Connect(removeESP))
+
+local lastTick = 0
+local function updateAll()
+    local now = os.clock()
+    if now - lastTick < 0.07 then return end
+    lastTick = now
+
+    local myPos = myRoot and myRoot.Position
+
+    for player, entry in pairs(entries) do
+        local bb = entry.Billboard
+        local char = player.Character
+        local head = char and (char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
+        local hum  = char and char:FindFirstChildOfClass("Humanoid")
+        local cv   = char and char:FindFirstChild("CharacterValues")
+
+        if not char or not head or not hum or hum.Health <= 0 or not cv then
+            if bb.Enabled then bb.Enabled = false end
+            continue
+        end
+
+        local dist = myPos and floor((head.Position - myPos).Magnitude + 0.5) or 0
+        if dist > espCfg.maxDist then
+            if bb.Enabled then bb.Enabled = false end
+            continue
+        end
+
+        if bb.Adornee ~= head then bb.Adornee = head end
+        if not bb.Enabled then bb.Enabled = true end
+
+        local reg = isRegent(char, cv)
+        if entry.lastReg ~= reg then
+            entry.lastReg = reg
+            entry.Regent.Visible = reg
+        end
+
+        local cnVal = cv:FindFirstChild("CharacterName")
+        local spVal = cv:FindFirstChild("Specie")
+        local cName = cnVal and tostring(cnVal.Value) or player.DisplayName
+        if entry.lastChar ~= cName then
+            entry.lastChar = cName
+            entry.CharLbl.Text = cName
+            local specie = spVal and tostring(spVal.Value) or ""
+            entry.CharLbl.TextColor3 = CHAR_COL[cName] or SPECIES_COL[specie] or COL_DEF
+        end
+
+        entry.CharLbl.Visible = espCfg.showChar
+        entry.CharLbl.TextSize = 14 * espCfg.thickness
+
+        if entry.lastDist ~= dist then
+            entry.lastDist = dist
+            entry.DistLbl.Text = format("[%d m] | ", dist)
+        end
+        entry.DistLbl.Visible = espCfg.showDist
+
+        local invis = isInvisible(char, cv)
+        if entry.lastInvis ~= invis then
+            entry.lastInvis = invis
+            entry.VisLbl.Text = invis and "Invisible" or "Visible"
+            entry.VisLbl.TextColor3 = invis and COL_INVIS or COL_VIS
+        end
+        entry.VisLbl.Visible = espCfg.showInvis
+
+        local hp    = floor(hum.Health + 0.5)
+        local maxHp = floor(hum.MaxHealth + 0.5)
+        if entry.lastHp ~= hp or entry.lastMax ~= maxHp then
+            entry.lastHp, entry.lastMax = hp, maxHp
+            entry.HpLbl.Text = format("HP %d/%d", hp, maxHp)
+            local frac = (maxHp > 0) and (hp / maxHp) or 1
+            entry.HpLbl.TextColor3 = (frac <= 0.30 and COL_HP_LOW) or (frac <= 0.60 and COL_HP_MID) or COL_HP_HI
+        end
+    end
+end
+
+local espConnLoop = nil
+local function setESPEnabled(state)
+    espCfg.enabled = state
+    if espConnLoop then
+        espConnLoop:Disconnect()
+        espConnLoop = nil
+    end
+    if state then
+        lastTick = 0
+        espConnLoop = RunService.Heartbeat:Connect(updateAll)
+        updateAll()
+    else
+        for _, entry in pairs(entries) do
+            if entry.Billboard.Enabled then entry.Billboard.Enabled = false end
+        end
+    end
+end
+
+-- =========================================================
+-- LIGAÇÃO DOS CONTROLES
+-- =========================================================
+hookSwitch(swCancel, function(v)
+    setEnabled(v)
+end)
+
+getgenv().syncPanelToggle = function(v)
+    setSwitch(swCancel, v)
+end
+
+hookSwitch(swEsp, function(v)
+    setESPEnabled(v)
+end)
+
+hookSwitch(swEspChar, function(v) espCfg.showChar = v end)
+hookSwitch(swEspMet, function(v) espCfg.showDist = v end)
+hookSwitch(swEspInv, function(v) espCfg.showInvis = v end)
+
+-- Sliders
+for _, s in ipairs(cont:GetDescendants()) do
+    if s.Name == "Slider" and s:IsA("Frame") then
+        local trilha = s.Trilha
+        local hit = s.Hit
+        local minimo = s:GetAttribute("Min")
+        local maximo = s:GetAttribute("Max")
+        local arrastando = false
+
+        local function mudar(x)
+            local p = math.clamp((x - trilha.AbsolutePosition.X) / trilha.AbsoluteSize.X, 0, 1)
+            trilha.Fill.Size = UDim2.fromScale(p, 1)
+            trilha.Bolinha.Position = UDim2.fromScale(p, 0.5)
+            local val = math.floor(minimo + (maximo - minimo) * p + 0.5)
+            s.Valor.Text = tostring(val)
+            if s:FindFirstAncestor("Ajustes") then
+                if s.Parent == cAjustes and s.Position.Y.Offset == 40 then
+                    espCfg.maxDist = val
+                elseif s.Parent == cAjustes and s.Position.Y.Offset == 82 then
+                    espCfg.thickness = val
+                end
+            end
+        end
+
+        hit.InputBegan:Connect(function(i)
+            if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+                arrastando = true
+                mudar(i.Position.X)
+            end
+        end)
+        UIS.InputChanged:Connect(function(i)
+            if arrastando and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+                mudar(i.Position.X)
+            end
+        end)
+        UIS.InputEnded:Connect(function(i)
+            if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+                arrastando = false
+            end
+        end)
+    end
+end
+
+-- =========================================================
+-- ARRASTAR PAINEL
+-- =========================================================
+local dragging, dragStart, startPos = false, nil, nil
+topo.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = painel.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end)
+
+UIS.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        painel.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + delta.X,
+            startPos.Y.Scale, startPos.Y.Offset + delta.Y
+        )
+    end
+end)
+
+-- =========================================================
+-- TECLAS (K = painel, F = habilidade)
+-- =========================================================
+UIS.InputBegan:Connect(function(i, gpe)
+    if gpe then return end
+    if i.KeyCode == Enum.KeyCode.K then
+        painel.Visible = not painel.Visible
+        return
+    end
+    if i.KeyCode == Enum.KeyCode.F then
+        setEnabled(not enabled)
+        if getgenv().syncPanelToggle then
+            getgenv().syncPanelToggle(enabled)
+        end
+    end
+end)
+
+-- =========================================================
+-- NEVE + FPS/PING
+-- =========================================================
+local rng = Random.new()
+local flocos = {}
+for i = 1, 90 do
+    local t = rng:NextInteger(3, 6)
+    local f = Instance.new("Frame")
+    f.Size = UDim2.fromOffset(t, t)
+    f.BackgroundColor3 = Color3.new(1, 1, 1)
+    f.BackgroundTransparency = rng:NextNumber(0.1, 0.5)
+    f.BorderSizePixel = 0
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(1, 0)
+    c.Parent = f
+    f.Parent = gui.Neve
+    flocos[i] = {
+        obj = f, x = rng:NextNumber(), y = rng:NextNumber(),
+        v = rng:NextNumber(0.04, 0.1), s = rng:NextNumber(0, 6.28),
+    }
+end
+
+local acumulado, quadros = 0, 0
+RunService.RenderStepped:Connect(function(dt)
+    for _, f in ipairs(flocos) do
+        f.y += f.v * dt
+        f.s += dt
+        if f.y > 1.02 then
+            f.y = -0.02
+            f.x = rng:NextNumber()
+        end
+        f.obj.Position = UDim2.new(f.x + math.sin(f.s) * 0.006, 0, f.y, 0)
+    end
+
+    acumulado += dt
+    quadros += 1
+    if acumulado >= 0.5 then
+        local fps = floor(quadros / acumulado + 0.5)
+        local ok, ping = pcall(function()
+            return floor(game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue() + 0.5)
+        end)
+        info.Text = fps .. " fps  " .. (ok and ping or 0) .. " ms"
+        acumulado, quadros = 0, 0
+    end
+end)
+
+-- =========================================================
+-- RESPONSIVO / CARREGAMENTO
+-- =========================================================
+local escala = painel:FindFirstChildOfClass("UIScale")
+local function ajustar()
+    local v = workspace.CurrentCamera.ViewportSize
+    escala.Scale = math.min(1, v.X / 680, v.Y / 440)
+end
+ajustar()
+workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(ajustar)
+
+rebuildWhitelistUI()
+load(false)
+if not next(F) then task.spawn(load, true) end
+
+LP.CharacterAdded:Connect(function()
+    fn, idx = nil, nil
+    table.clear(F)
+    task.delay(0.5, function() load(true) end)
+end)
+
+local function unload()
+    setEnabled(false)
+    setESPEnabled(false)
+    for _, c in ipairs(espConns) do pcall(function() c:Disconnect() end) end
+    table.clear(espConns)
+    for p in pairs(entries) do removeESP(p) end
+    if espFolder then espFolder:Destroy() end
+    if gui then gui:Destroy() end
+    if getgenv().BW_Panel_Unload == unload then
+        getgenv().BW_Panel_Unload = nil
+    end
+end
+getgenv().BW_Panel_Unload = unload
+
+print("Bewitched carregado. Aperte K para abrir o painel.")
